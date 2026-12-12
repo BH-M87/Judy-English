@@ -321,6 +321,8 @@
       padding: 1px 9px; border-radius: 999px; font-size: 12px; font-weight: 900;
       margin-right: 5px; vertical-align: baseline;
     }
+    #playbackStatus { margin: 5px 0 0; font-size: 13px; color: var(--ink-muted); text-align: center; }
+    #playbackStatus:empty { display: none; }
 
     /* Chunky Kid-Friendly Slider & +/-10s Vector Pills */
     .p-progress-wrap {
@@ -970,6 +972,7 @@
             <span id="nowDescTxt">点击下方播放键开始收听吧</span>
             <a id="audioSource" target="_blank" rel="noopener noreferrer" hidden>来源</a>
           </div>
+          <p id="playbackStatus" role="status"></p>
         </div>
 
         <!-- Thick Progress Slider & Crisp Vector +/-10s Pills -->
@@ -1286,6 +1289,7 @@
 
     function lockApp() {
       const audio = document.getElementById('audioEl');
+      resetPlaybackSource();
       audio.pause();
       audio.removeAttribute('src');
       localStorage.removeItem(STORAGE_PASS_KEY);
@@ -1665,6 +1669,74 @@
     const curTimeLbl = document.getElementById('curTimeLbl');
     const durTimeLbl = document.getElementById('durTimeLbl');
     const artStage = document.getElementById('artStage');
+    const playbackStatus = document.getElementById('playbackStatus');
+    let playRequested = false;
+    let bufferedAudioUrl = '';
+    let bufferRequest = null;
+
+    function pausePlayback() {
+      playRequested = false;
+      bufferRequest?.abort();
+      bufferRequest = null;
+      playbackStatus.textContent = '';
+      audioEl.pause();
+    }
+
+    function resetPlaybackSource() {
+      pausePlayback();
+      if (bufferedAudioUrl) URL.revokeObjectURL(bufferedAudioUrl);
+      bufferedAudioUrl = '';
+    }
+
+    async function recoverPlayback(track, error) {
+      if (!playRequested || currentTrack !== track || bufferRequest || error?.name === 'AbortError') return;
+      if (error?.name === 'NotAllowedError') {
+        playRequested = false;
+        playbackStatus.textContent = '轻点播放继续收听';
+        return;
+      }
+      if (bufferedAudioUrl || !track.src.startsWith('https://raw.githubusercontent.com/')) {
+        playRequested = false;
+        playbackStatus.textContent = '暂时无法播放，请点播放重试';
+        return;
+      }
+
+      // Some media engines fail to stream a remote file even when the browser can fetch it.
+      const request = new AbortController();
+      bufferRequest = request;
+      playbackStatus.textContent = '正在载入整集音频…';
+      try {
+        const response = await fetch(track.src, { signal: request.signal, credentials: 'omit' });
+        if (!response.ok) throw new Error('Audio download failed');
+        const bytes = await response.arrayBuffer();
+        if (request.signal.aborted || currentTrack !== track || !playRequested) return;
+        bufferedAudioUrl = URL.createObjectURL(new Blob([bytes], { type: 'audio/mp4' }));
+        audioEl.src = bufferedAudioUrl;
+        audioEl.playbackRate = SPEEDS[state.speedIdx].rate;
+        await audioEl.play();
+      } catch (err) {
+        if (!request.signal.aborted && currentTrack === track) {
+          playRequested = false;
+          playbackStatus.textContent = err.name === 'NotAllowedError' ? '音频已载入，轻点播放' : '载入失败，请点播放重试';
+        }
+      } finally {
+        if (bufferRequest === request) bufferRequest = null;
+      }
+    }
+
+    function startPlayback() {
+      if (!currentTrack || bufferRequest) return;
+      playRequested = true;
+      playbackStatus.textContent = '';
+      const track = currentTrack;
+      if (audioEl.error) {
+        if (bufferedAudioUrl) URL.revokeObjectURL(bufferedAudioUrl);
+        bufferedAudioUrl = '';
+        audioEl.src = track.src;
+        audioEl.playbackRate = SPEEDS[state.speedIdx].rate;
+      }
+      audioEl.play().catch(err => recoverPlayback(track, err));
+    }
 
     function setSliderFill(pct) {
       seekSlider.style.setProperty('--prog', Math.max(0, Math.min(100, pct)) + '%');
@@ -1683,6 +1755,7 @@
 
     function loadTrackIntoPlayer(trk, autoPlay) {
       if (!trk) return;
+      resetPlaybackSource();
       currentTrack = trk;
       if (!activeQueue.length || !activeQueue.some(t => t.id === trk.id)) {
         activeQueue = filteredTracks.length ? filteredTracks.slice() : CATALOG.tracks.slice();
@@ -1726,9 +1799,7 @@
       audioEl.playbackRate = SPEEDS[state.speedIdx].rate;
       localStorage.setItem(STORAGE_LAST_KEY, String(trk.id));
 
-      if (autoPlay) {
-        audioEl.play().catch(() => {});
-      }
+      if (autoPlay) startPlayback();
 
       renderTrackCards();
       if (playlistSheet.classList.contains('open')) renderSheetList();
@@ -1766,8 +1837,8 @@
         playTrackById(CATALOG.tracks[0].id, true);
         return;
       }
-      if (audioEl.paused) audioEl.play().catch(() => {});
-      else audioEl.pause();
+      if (bufferRequest || !audioEl.paused) pausePlayback();
+      else startPlayback();
     }
 
     playPauseBtn.addEventListener('click', togglePlayPause);
@@ -1820,7 +1891,7 @@
         state.timerEndTs = 0;
         state.timerIdx = 0;
         clearInterval(timerInterval);
-        audioEl.pause();
+        pausePlayback();
         txt.textContent = '睡眠定时';
         btn.classList.remove('highlight-timer');
         return;
@@ -1843,6 +1914,7 @@
     });
 
     audioEl.addEventListener('play', () => {
+      playbackStatus.textContent = '';
       playPauseBtn.innerHTML = UI_ICONS.pause;
       miniPlayBtn.innerHTML = UI_ICONS.pause;
       artStage.classList.add('is-playing');
@@ -1851,6 +1923,9 @@
       playPauseBtn.innerHTML = UI_ICONS.play;
       miniPlayBtn.innerHTML = UI_ICONS.play;
       artStage.classList.remove('is-playing');
+    });
+    audioEl.addEventListener('error', () => {
+      if (currentTrack && audioEl.error) recoverPlayback(currentTrack, audioEl.error);
     });
 
     let isSeeking = false;
@@ -1883,7 +1958,7 @@
       const mode = PLAY_MODES[state.modeIdx].id;
       if (mode === 'one') {
         audioEl.currentTime = 0;
-        audioEl.play().catch(() => {});
+        startPlayback();
       } else if (mode === 'list' || mode === 'shuf') {
         playNextOrPrev(1);
       } else {
@@ -1899,8 +1974,8 @@
         album: trk.subgroup,
         artwork: [{ src: coverUrl, sizes: '384x384', type: 'image/webp' }],
       });
-      navigator.mediaSession.setActionHandler('play', () => audioEl.play());
-      navigator.mediaSession.setActionHandler('pause', () => audioEl.pause());
+      navigator.mediaSession.setActionHandler('play', startPlayback);
+      navigator.mediaSession.setActionHandler('pause', pausePlayback);
       navigator.mediaSession.setActionHandler('previoustrack', () => playNextOrPrev(-1));
       navigator.mediaSession.setActionHandler('nexttrack', () => playNextOrPrev(1));
       navigator.mediaSession.setActionHandler('seekbackward', () => {
